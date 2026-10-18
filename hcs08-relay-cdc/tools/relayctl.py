@@ -9,6 +9,9 @@ Examples:
     relayctl.py bootloader      # restart as USB drive RELAYBOOT for an update
     relayctl.py current         # 50 Hz current per output in A
     relayctl.py adc             # debug: all ADC inputs (to find the sensor channels)
+    relayctl.py diag            # CPU/USB reset diagnostics and event log
+    relayctl.py zc cal 1        # calibrate zero-cross switching of relay 1 (load on)
+    relayctl.py current dc      # DC part per output
     relayctl.py --port /dev/ttyACM1 raw "TOGGLE 2"
 
 Requires pyserial (pip install pyserial).
@@ -48,15 +51,17 @@ def main():
         line = " ".join([cmd] + [x.upper() for x in a.args])
 
     # opening the port asserts DTR, which the firmware needs to send replies.
-    # Switching pulses take ~120 ms per relay, so ON ALL needs ~0.7 s.
-    # The ADC report has several "ADC ..." lines, then "OK".
-    with serial.Serial(port, 115200, timeout=3) as s:
+    # Switching pulses take ~120 ms per relay (OFF with zero-cross ~0.2 s).
+    # ADC, DIAG and ZC CAL print several lines, then "OK"; ZC CAL takes ~10 s.
+    multi = ("ADC ", "DIAG ", "ZC ")
+    timeout = 20 if line.startswith("ZC CAL") else 3
+    with serial.Serial(port, 115200, timeout=timeout) as s:
         s.reset_input_buffer()
         s.write((line + "\n").encode("ascii"))
         while True:
             reply = s.readline().decode("ascii", "replace").strip()
             print(reply)
-            if not reply.startswith("ADC "):
+            if not reply.startswith(multi):
                 break
     sys.exit(0 if reply and not reply.startswith("ERR") else 1)
 

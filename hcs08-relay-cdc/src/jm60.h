@@ -58,6 +58,8 @@ extern uint8_t host_mem[0x10000];
 
 /* ---- TPM2 (current sampling interrupt) ---- */
 #define TPM2SC   REG8(0x0060)
+#define TPM2CNTH REG8(0x0061)        /* read CNTH first: latches CNTL */
+#define TPM2CNTL REG8(0x0062)
 #define TPM2MODH REG8(0x0063)
 #define TPM2MODL REG8(0x0064)
 #define TPMSC_TOIE  0x40

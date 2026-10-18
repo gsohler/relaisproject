@@ -20,6 +20,10 @@
 #include "usb_cdc.h"
 #include "usb_desc.h"
 #include "serial.h"
+#include "diag.h"
+#ifdef HOST_TEST
+extern void host_delay_hook(uint16_t ms);
+#endif
 
 #define BUF_EP0_OUT 0x1880
 #define BUF_EP0_IN  0x18A0
@@ -526,7 +530,9 @@ void usb_poll(void)
         return;                     /* e.g. delay_ms() before usb_init() */
     s = INTSTAT;
 
-    if (s & INT_USBRST) {
+    if (s & INT_USBRST) {           /* host resets the bus (also at plug-in) */
+        DIAG->usb_resets++;
+        diag_event(EV_USB_RESET, 0, 0);
         usb_bus_reset();
         return;
     }
@@ -534,9 +540,20 @@ void usb_poll(void)
         EPCTL(0) &= (uint8_t)~EPCTL_EPSTALL;
         INTSTAT_CLR(INT_STALL);
     }
-    if (s & INT_ERROR) {
-        ERRSTAT_CLR(0xFF);
-        INTSTAT_CLR(INT_ERROR);
+    {                               /* CRC, bit stuffing, timeout ...: disturbed bus */
+        uint8_t e = ERRSTAT;        /* read directly: ERRORF depends on ERRENB */
+        if (e) {
+            DIAG->usb_errors++;
+            DIAG->errstat |= e;
+            diag_event(EV_USB_ERROR, e, 0);
+            ERRSTAT_CLR(0xFF);
+        }
+        if (s & INT_ERROR)
+            INTSTAT_CLR(INT_ERROR);
+    }
+    if (s & INT_SLEEP) {
+        DIAG->usb_sleeps++;
+        diag_event(EV_USB_SLEEP, 0, 0);
     }
     if (s & (INT_SLEEP | INT_RESUME | INT_SOFTOK))
         INTSTAT_CLR(s & (INT_SLEEP | INT_RESUME | INT_SOFTOK));
@@ -596,6 +613,9 @@ void cdc_putc(char c)
     if (!usb_configuration || !cdc_dtr())
         return;
     while (TX_COUNT() == TX_SIZE - 1) {
+#ifdef HOST_TEST
+        host_delay_hook(0);         /* lets the test harness read IN packets */
+#endif
         usb_poll();
         if (!usb_configuration || !cdc_dtr() || ++timeout == 0)
             return;                 /* host gone or not reading: drop */

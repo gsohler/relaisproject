@@ -3,6 +3,7 @@
  * the host tests and tools/mkfw.py (keep the numbers there in sync!).
  *
  *   0x1200 .. 0x15FF  relay state log (application, nvstate.c), kept by updates
+ *   0x1600 .. 0x17FF  calibration (application, cal.c), kept by updates
  *   0x1960 .. 0xDBAF  application code and constants
  *   0xDBB0 .. 0xDBBF  application info block (written last by the bootloader)
  *   0xDBC0 .. 0xDBFF  application vector table (hardware vector redirection)
@@ -64,6 +65,15 @@
 #define BOOT_COUNT_ADDR  0x10AAu
 #define BOOT_CRASH_LIMIT 3          /* abnormal resets in a row -> bootloader */
 #define APP_CONFIRM_MS   5000u      /* app runs this long -> counter cleared */
+
+/* Diagnostics block (diag.c) in RAM that the startup code does not clear,
+ * so it survives CPU resets (not a real power-off). Below the stacks. */
+#define DIAG_ADDR        0x0C00u
+#define DIAG_SIZE        0x0080u
+
+/* Calibration page (cal.c): zero-cross delays, sensor zero points.
+ * Outside the application area, so firmware updates keep it. */
+#define CAL_PAGE         0x1600u
 
 #define BOOT_MAGIC_ADDR  0x10ACu
 #define BOOT_MAGIC_0     'B'

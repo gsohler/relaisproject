@@ -22,6 +22,62 @@ uint8_t host_mem[0x10000];
 static double sim_ms;
 static double cur_a[16], cur_ph[16], cur_h3[16], cur_noise[16], cur_hz[16];
 static uint16_t adc_fixed[32];
+static double cur_dc[16], zero_adc = 2040;
+
+/* ---- relay model (zero-cross tests): the contact opens delay_true ms after
+ * the start of the OFF pulse; the arc then burns until the next current
+ * zero, so the current stops at the first zero after the opening ---- */
+static int relay_model;
+static double coil_offset;      /* ADC steps added while a coil is energized */
+static int conducting[16];
+static double cut_ms[16], delay_true[16], open_ms[16], open_amp[16];
+static int fired_zc[16];
+
+/* load current without DC. shape 0: sine (+3rd harmonic); shape 1: a
+ * rectifier/capacitor load (LED lamp) drawing a decaying pulse from 2.5 to
+ * 7.5 ms of every half period, zero in between (like the measured trace) */
+static int cur_shape[16];
+static double i_model(int ch, double t)
+{
+    double f = cur_hz[ch] ? cur_hz[ch] : 50.0, w = 2 * M_PI * f * t / 1000.0 + cur_ph[ch];
+    if (cur_shape[ch] == 1) {
+        double ph = fmod(w, M_PI);
+        if (ph < 0) ph += M_PI;
+        double sg = fmod(w, 2 * M_PI);
+        if (sg < 0) sg += 2 * M_PI;
+        sg = sg < M_PI ? 1 : -1;
+        if (ph < 0.25 * M_PI || ph > 0.75 * M_PI)
+            return 0;
+        return sg * cur_a[ch] * 2.0 * (1.0 - (ph - 0.25 * M_PI) / (0.5 * M_PI));
+    }
+    return cur_a[ch] * sqrt(2) * (sin(w) + cur_h3[ch] * sin(3 * w));
+}
+
+/* first time >= t at which the current is zero (the arc goes out) */
+static double next_zero(int ch, double t)
+{
+    double f = cur_hz[ch] ? cur_hz[ch] : 50.0, w = 2 * M_PI * f / 1000.0;
+    if (cur_shape[ch] == 0 && cur_h3[ch] == 0) {
+        double k = ceil((w * t + cur_ph[ch]) / M_PI);
+        return (k * M_PI - cur_ph[ch]) / w;
+    }
+    double i0 = i_model(ch, t);
+    if (i0 == 0)
+        return t;
+    for (double u = t; u < t + 30; u += 0.002) {
+        double i = i_model(ch, u);
+        if (i == 0 || (i > 0) != (i0 > 0))
+            return u;
+    }
+    return t + 30;
+}
+
+static void contact_opens(int ch, double t)
+{
+    open_ms[ch] = t;
+    open_amp[ch] = i_model(ch, t);                  /* A at opening */
+    cut_ms[ch] = cur_a[ch] ? next_zero(ch, t) : t;
+}
 static const uint8_t sensor_ch[6] = CURRENT_ADC_CHANNELS;
 uint16_t host_adc(uint8_t adc_ch)
 {
@@ -35,8 +91,18 @@ uint16_t host_adc(uint8_t adc_ch)
         return 2040;                    /* not a sensor: idle level */
     double lsb_a = CURRENT_UA_PER_LSB / 1e6;            /* A per step */
     double f = cur_hz[ch] ? cur_hz[ch] : 50.0, w = 2 * M_PI * f * sim_ms / 1000.0;
-    double i = cur_a[ch] * sqrt(2) * (sin(w + cur_ph[ch]) + cur_h3[ch] * sin(3 * w));
-    double v = 2040 + i / lsb_a + cur_noise[ch] * ((rand() % 2001) / 1000.0 - 1.0);
+    double i = i_model(ch, sim_ms) + cur_dc[ch];
+    (void)w;
+    if (relay_model && (!conducting[ch] || sim_ms >= cut_ms[ch]))
+        i = 0;                                          /* contact open, arc out */
+    double v = zero_adc + i / lsb_a + cur_noise[ch] * ((rand() % 2001) / 1000.0 - 1.0);
+    if (relay_model && coil_offset) {               /* coil current shifts the ground */
+        static const uint8_t pins_c[6][2] = RELAY_PINS;
+        for (int r = 0; r < 6; r++)
+            for (int o = 0; o < 2; o++)
+                if ((host_mem[(pins_c[r][o] >> 4) * 2] >> (pins_c[r][o] & 7)) & 1)
+                    v += coil_offset;
+    }
     if (v < 0) v = 0;
     if (v > 4095) v = 4095;
     return (uint16_t)lround(v);
@@ -177,9 +243,46 @@ static int ep2_toggle_host;
 static char capture[4096];
 static int capture_len, capturing;
 
+static int isr_in_delay;
+static void relay_pins_model(void)
+{
+    if (!relay_model)
+        return;
+    static const uint8_t pins_h[6][2] = RELAY_PINS;
+    for (int r = 0; r < 6; r++) {
+        int on_act = (host_mem[(pins_h[r][0] >> 4) * 2] >> (pins_h[r][0] & 7)) & 1;
+        int off_act = (host_mem[(pins_h[r][1] >> 4) * 2] >> (pins_h[r][1] & 7)) & 1;
+        if (on_act) { conducting[r] = 1; cut_ms[r] = 1e18; fired_zc[r] = 0; }
+        if (off_act && conducting[r] && cut_ms[r] > 1e17)   /* direct OFF pulse */
+            contact_opens(r, sim_ms + delay_true[r]);
+    }
+}
+
+/* zero-cross pulse started by the ISR at tick start + cnt / 24000 ms */
+void host_zc_fire(uint16_t tick, uint16_t cnt)
+{
+    (void)tick;
+    static const uint8_t pins_h[6][2] = RELAY_PINS;
+    for (int r = 0; r < 6; r++)
+        if (zci.fire_port == HW_PTR((pins_h[r][1] >> 4) * 2) &&
+            zci.fire_mask == (1 << (pins_h[r][1] & 7))) {
+            fired_zc[r] = 1;
+            if (relay_model)
+                contact_opens(r, sim_ms + cnt / 24000.0 + delay_true[r]);
+        }
+}
+
 void host_delay_hook(uint16_t ms)
 {
-    sim_ms += ms;
+    relay_pins_model();
+    if (isr_in_delay) {
+        for (uint16_t k = 0; k < ms; k++) {
+            current_isr();
+            sim_ms += 1;
+        }
+    } else {
+        sim_ms += ms;
+    }
     if (capturing) {                    /* host keeps reading during long commands */
         int d1, n;
         usb_poll();
@@ -198,7 +301,8 @@ void host_delay_hook(uint16_t ms)
                 char t[16];
                 if (ms == RELAY_PULSE_MS) snprintf(t, sizeof t, "P%c%d ", 'A' + port, bit);
                 else snprintf(t, sizeof t, "P%c%d:%d ", 'A' + port, bit, ms);
-                strcat(pulse_log, t);
+                if (strlen(pulse_log) + strlen(t) < sizeof pulse_log)
+                    strcat(pulse_log, t);
             }
         }
     }
@@ -343,6 +447,7 @@ int main(void)
     int n;
 
     memset(host_mem + 0x10B0, 0xFF, 0x1800 - 0x10B0);   /* erased flash block */
+    cal_init();                          /* erased: defaults */
     relay_init();                        /* nothing saved: all OFF */
     expect_pulses("PE1 PE3 PE5 PE7 PF1 PF3");
     CHECK(PTEDD == 0xFF && PTED == 0x00 && PTFDD == 0x0F, "relay init");
@@ -411,7 +516,7 @@ int main(void)
     expect_reply("ON 9\n", "ERR relay\r\n");
     expect_reply("FOO\n", "ERR command 'FOO'\r\n");
     expect_reply("\x1b[AX\n", "ERR command '<1B>[AX'\r\n");
-    expect_reply("IDX\x7f\n", "ID 6-Channel Relay Board FW 1.11 SN NOSERIAL\r\n");  /* backspace */
+    expect_reply("IDX\x7f\n", "ID 6-Channel Relay Board FW 1.12 SN NOSERIAL\r\n");  /* backspace */
     expect_reply("ON 2\nON 4\nGET\n", "OK\r\nOK\r\nSTATE 2A\r\n");
     expect_pulses("PE2 PE6");
     /* command split across two packets */
@@ -475,7 +580,7 @@ int main(void)
         static const uint8_t slot[10] = { 0x3F, 0x9A, 0x07, 0xC2, 0xD4, 0x1B, 0x88, 0xE5, 0x90, 0x4C };
         memcpy(host_mem + SERIAL_ADDR, slot, 10);
         expect_reply("SERIAL\n", "SERIAL 3F9A07C2D41B88E5\r\n");
-        expect_reply("ID\n", "ID 6-Channel Relay Board FW 1.11 SN 3F9A07C2D41B88E5\r\n");
+        expect_reply("ID\n", "ID 6-Channel Relay Board FW 1.12 SN 3F9A07C2D41B88E5\r\n");
         n = control_read(0x80, 6, 0x0303, 0x0409, 255, buf);
         char sn[17] = { 0 };
         for (int k = 0; k < 16; k++) sn[k] = (char)buf[2 + 2 * k];
@@ -591,6 +696,324 @@ int main(void)
                   "ADC report '%s'", capture);
         }
         pulse_log[0] = 0;
+    }
+
+    /* ---- DC part and zero point ---- */
+    {
+        uint16_t i50, irms;
+        int16_t dc;
+        char rx[256];
+        for (int c = 0; c < 6; c++) { cur_a[c] = cur_h3[c] = cur_ph[c] = cur_hz[c] = cur_noise[c] = 0; }
+        relay_set_mask(0);                              /* all off: zero can be learned */
+        zero_adc = 2052;                                /* real zero, nominal is 2048 */
+        current_init();
+        run_window();
+        CHECK(current_get_dc(0, &dc) == CURRENT_ZERO_NOMINAL, "zero not learned yet");
+        send_cmd("CURRENT DC\n");
+        bulk_rx(rx);
+        CHECK(!strncmp(rx, "CURRENT 1:+0.05? 2:+0.05?", 25), "CURRENT DC nominal '%s'", rx);
+        run_window();
+        run_window();                                   /* learn_skip over: learned */
+        CHECK(current_get_dc(0, &dc) == CURRENT_ZERO_KNOWN && abs(dc) <= 2, "learned zero, dc %d", dc);
+        relay_switch(0, 1);                             /* DC load on relay 1 */
+        cur_dc[0] = 1.5;
+        cur_dc[1] = -0.8;                               /* relay 2 off: must not be learned as zero */
+        run_window(); run_window(); run_window();
+        current_get_dc(0, &dc);
+        CHECK(abs(dc - 1500) <= 15, "DC 1.5 A: %d mA", dc);
+        current_get(0, &i50, &irms);
+        CHECK(i50 < 30 && abs((int)irms - 1500) <= 15, "DC: 50 Hz %u, RMS %u", i50, irms);
+        current_get_dc(1, &dc);
+        CHECK(dc == 0, "relay off: the reading becomes the zero (%d)", dc);
+        cur_dc[1] = 0;
+        run_window(); run_window(); run_window();
+        current_get_dc(1, &dc);
+        CHECK(abs(dc) <= 2, "relay 2 zero relearned (%d)", dc);
+        send_cmd("CURRENT DC\n");
+        bulk_rx(rx);
+        CHECK(!strncmp(rx, "CURRENT 1:+1.50 2:+0.00", 23), "CURRENT DC '%s'", rx);
+        /* AC + DC: true RMS = sqrt(ac^2 + dc^2) */
+        cur_a[0] = 1.0;
+        run_window(); run_window();
+        current_get(0, &i50, &irms);
+        CHECK(abs((int)i50 - 1000) <= 15 && abs((int)irms - 1803) <= 20, "AC+DC: 50 Hz %u, RMS %u", i50, irms);
+        /* CURRENT ZERO stores the zero points in flash */
+        cur_a[0] = 0; cur_dc[0] = 0;
+        run_window(); run_window();
+        expect_reply("CURRENT ZERO\n", "OK\r\n");
+        cal_init();
+        CHECK(cal.zero[0] >= 2051 * 16 && cal.zero[0] <= 2053 * 16, "stored zero %u", cal.zero[0]);
+        current_init();                                 /* stored zero used at once */
+        run_window();
+        CHECK(current_get_dc(0, &dc) == CURRENT_ZERO_KNOWN && abs(dc) <= 2, "stored zero after init %d", dc);
+        relay_switch(0, 0);
+        expect_reply("CURRENT FOO\n", "ERR args\r\n");
+    }
+
+    /* ---- zero-cross switching OFF ---- */
+    {
+        char rx[1024];
+        uint16_t i50, irms;
+        int late = 0, worst_i = 0;
+        double worst_gap = 0, best_gap = 99;
+        relay_model = 1;
+        isr_in_delay = 1;
+        coil_offset = 25;                               /* like the real board: ~29 steps */
+        for (int c = 0; c < 6; c++) { cur_a[c] = cur_dc[c] = 0; conducting[c] = 0; delay_true[c] = 5.0; }
+        cur_a[0] = 0.18;                                /* 40 W lamp at 230 V */
+        cur_ph[0] = 0.7;
+        cur_noise[0] = 2;
+        delay_true[0] = 6.3;                            /* real contact delay */
+        relay_switch(0, 1);
+        for (int k = 0; k < 400; k++) { delay_ms(1); current_task(); }
+        current_get(0, &i50, &irms);
+        CHECK(abs((int)i50 - 180) <= 10, "lamp current %u mA", i50);
+
+        /* without calibration (default 8 ms, true 6.3 ms): opens ~2 ms early, not late */
+        relay_switch(0, 0);
+        CHECK(fired_zc[0], "zero-cross pulse fired");
+        {
+            send_cmd("ZC\n");
+            bulk_rx(rx);
+            CHECK(strstr(rx, "ZC ON delay ms 1:8.00?") && strstr(rx, "(zero-cross)"), "uncalibrated: '%s'", rx);
+        }
+
+        {   /* details of the last attempt, raw samples */
+            char big[2048];
+            capture_len = 0;
+            memset(capture, 0, sizeof capture);
+            capturing = 1;
+            send_cmd("ZC\n");
+            capturing = 0;
+            bulk_rx(big);
+            strcat(capture, big);
+            CHECK(strstr(capture, "ZC load: sine, target = zero crossing") && strstr(capture, "lead ") &&
+                  strstr(capture, "OK\r\n"), "ZC details '%s'", capture);
+            relay_switch(0, 1);
+            for (int k = 0; k < 300; k++) { delay_ms(1); current_task(); }
+            capture_len = 0;
+            memset(capture, 0, sizeof capture);
+            capturing = 1;
+            send_cmd("CURRENT TRACE 1\n");
+            capturing = 0;
+            bulk_rx(big);
+            strcat(capture, big);
+            CHECK(strstr(capture, "TRACE 0: ") && strstr(capture, "TRACE 90: ") &&
+                  strstr(capture, "TRACE zero ") && strstr(capture, "OK\r\n"), "TRACE '%s'", capture);
+            expect_reply("CURRENT TRACE 9\n", "ERR relay\r\n");
+        }
+
+        /* calibration */
+        relay_switch(0, 1);
+        for (int k = 0; k < 400; k++) { delay_ms(1); current_task(); }
+        capture_len = 0;
+        memset(capture, 0, sizeof capture);
+        capturing = 1;
+        send_cmd("ZC CAL 1\n");
+        capturing = 0;
+        bulk_rx(rx);
+        strcat(capture, rx);
+        CHECK(strstr(capture, "OK\r\n"), "ZC CAL reply '%s'", capture);
+        CHECK(fabs(cal.delay[0] / 256.0 - 6.3) < 0.35, "calibrated delay %.2f ms (true 6.30)", cal.delay[0] / 256.0);
+        CHECK(relay_get_mask() & 1, "relay back on after calibration");
+
+        /* now many OFF switchings with different phases and mains frequency */
+        for (int r = 0; r < 20; r++) {
+            cur_ph[0] = r * 0.37;
+            cur_hz[0] = r % 3 == 0 ? 49.9 : r % 3 == 1 ? 50.1 : 50.0;
+            relay_switch(0, 1);
+            for (int k = 0; k < 300; k++) { delay_ms(1); current_task(); }
+            fired_zc[0] = 0;
+            relay_switch(0, 0);
+            CHECK(fired_zc[0], "run %d: zero-cross used", r);
+            double gap = next_zero(0, open_ms[0]) - open_ms[0];   /* opened before the zero by */
+            if (gap > worst_gap) worst_gap = gap;
+            if (gap < best_gap) best_gap = gap;
+            int amp = (int)lround(fabs(open_amp[0]) / (0.18 * sqrt(2)) * 100);
+            if (amp > worst_i) worst_i = amp;
+            if (gap > 9.0) late++;                      /* opened after a zero */
+        }
+        CHECK(late == 0 && worst_gap < 1.2 && worst_i < 35,
+              "zero-cross: late %d, worst opening %.2f ms before zero, worst current %d %% of peak",
+              late, worst_gap, worst_i);
+        printf("zero-cross: calibrated delay %.2f ms (true 6.30), opening %.2f..%.2f ms before the zero, "
+               "current at opening <= %d %% of peak\n", cal.delay[0] / 256.0, best_gap, worst_gap, worst_i);
+
+        /* a 2 A load (e.g. a motor or a heater): larger signal, tighter timing */
+        {
+            double wg = 0, bg = 99;
+            int wi = 0, lt = 0;
+            cur_a[0] = 2.0;
+            for (int r = 0; r < 20; r++) {
+                cur_ph[0] = r * 0.53;
+                cur_hz[0] = r % 2 ? 49.9 : 50.1;
+                relay_switch(0, 1);
+                for (int k = 0; k < 300; k++) { delay_ms(1); current_task(); }
+                relay_switch(0, 0);
+                double gap = next_zero(0, open_ms[0]) - open_ms[0];
+                int amp = (int)lround(fabs(open_amp[0]) / (2.0 * sqrt(2)) * 100);
+                if (gap > wg) wg = gap;
+                if (gap < bg) bg = gap;
+                if (amp > wi) wi = amp;
+                if (gap > 9.0) lt++;
+            }
+            CHECK(lt == 0 && wg < 0.9 && wi < 25, "2 A: late %d, opening %.2f..%.2f ms, current %d %%", lt, bg, wg, wi);
+            printf("zero-cross 2 A: opening %.2f..%.2f ms before the zero, current at opening <= %d %% of peak\n",
+                   bg, wg, wi);
+            cur_a[0] = 0.18;
+            cur_hz[0] = 0;
+        }
+
+        /* LED lamp (pulses near the voltage peaks, zero in between): the
+         * contact must open inside a current-free gap */
+        {
+            int in_gap = 0, runs = 20;
+            char big[2048];
+            cur_shape[0] = 1;
+            cur_a[0] = 0.18;
+            for (int r = 0; r < runs; r++) {
+                cur_ph[0] = r * 0.41;
+                cur_hz[0] = r % 2 ? 49.9 : 50.1;
+                relay_switch(0, 1);
+                for (int k = 0; k < 300; k++) { delay_ms(1); current_task(); }
+                fired_zc[0] = 0;
+                relay_switch(0, 0);
+                CHECK(fired_zc[0], "LED run %d: zero-cross used", r);
+                if (open_amp[0] == 0)
+                    in_gap++;
+            }
+            CHECK(in_gap == runs, "LED lamp: opened in a gap %d of %d times", in_gap, runs);
+            printf("zero-cross LED lamp: opened without current %d of %d times\n", in_gap, runs);
+            capture_len = 0;
+            memset(capture, 0, sizeof capture);
+            capturing = 1;
+            send_cmd("ZC\n");
+            capturing = 0;
+            bulk_rx(big);
+            strcat(capture, big);
+            CHECK(strstr(capture, "ZC load: pulses, target = middle of a ") && strstr(capture, "(zero-cross)"),
+                  "ZC LED details '%s'", capture);
+            /* calibration with a load with gaps (dimmer/LED): result = boundary + half gap.
+             * With a too short default delay (5 ms, true 8.6 ms) the OFF is LATE first. */
+            {
+                uint16_t keep = cal.delay[0];
+                double keep_true = delay_true[0];
+                delay_true[0] = 8.6;
+                cal.delay[0] = CAL_NONE;
+                relay_switch(0, 1);
+                for (int k = 0; k < 300; k++) { delay_ms(1); current_task(); }
+                capture_len = 0;
+                memset(capture, 0, sizeof capture);
+                capturing = 1;
+                send_cmd("ZC CAL 1\n");
+                capturing = 0;
+                bulk_rx(big);
+                strcat(capture, big);
+                CHECK(strstr(capture, "OK\r\n"), "ZC CAL with LED '%s'", capture);
+                CHECK(fabs(cal.delay[0] / 256.0 - 8.6) < 0.8, "gap calibration %.2f ms (true 8.60)",
+                      cal.delay[0] / 256.0);
+                printf("zero-cross LED calibration: %.2f ms (true 8.60)\n", cal.delay[0] / 256.0);
+                int ok_runs = 0;
+                for (int r = 0; r < 10; r++) {
+                    cur_ph[0] = r * 0.61;
+                    relay_switch(0, 1);
+                    for (int k = 0; k < 300; k++) { delay_ms(1); current_task(); }
+                    relay_switch(0, 0);
+                    if (open_amp[0] == 0)
+                        ok_runs++;
+                }
+                CHECK(ok_runs == 10, "LED after calibration: %d of 10 without current", ok_runs);
+                cal.delay[0] = keep;
+                delay_true[0] = keep_true;
+            }
+            relay_switch(0, 0);
+            cur_shape[0] = 0;
+            cur_hz[0] = 0;
+        }
+
+        /* DC or no load: switched at once */
+        relay_switch(0, 1);
+        cur_a[0] = 0; cur_dc[0] = 2.0;
+        for (int k = 0; k < 300; k++) { delay_ms(1); current_task(); }
+        fired_zc[0] = 0;
+        relay_switch(0, 0);
+        CHECK(!fired_zc[0], "DC load: direct");
+        /* DC with AC ripple (never crosses zero): direct as well */
+        relay_switch(0, 1);
+        cur_a[0] = 0.3; cur_dc[0] = 2.0;
+        for (int k = 0; k < 300; k++) { delay_ms(1); current_task(); }
+        fired_zc[0] = 0;
+        relay_switch(0, 0);
+        CHECK(!fired_zc[0], "DC + ripple: direct");
+        cur_dc[0] = 0;
+
+        /* ZC OFF: direct, setting stored */
+        expect_reply("ZC OFF\n", "OK\r\n");
+        cal_init();
+        CHECK(!zc_enabled(), "ZC OFF stored");
+        cur_a[0] = 0.18;
+        relay_switch(0, 1);
+        for (int k = 0; k < 300; k++) { delay_ms(1); current_task(); }
+        fired_zc[0] = 0;
+        relay_switch(0, 0);
+        CHECK(!fired_zc[0], "ZC OFF: direct");
+        expect_reply("ZC ON\n", "OK\r\n");
+        expect_reply("ZC CAL 7\n", "ERR relay\r\n");
+        cur_a[0] = 0;
+        expect_reply("ZC CAL 2\n", "ERR no AC load\r\n");
+        expect_reply("ZC FOO\n", "ERR args\r\n");
+
+        /* event log */
+        capture_len = 0;
+        memset(capture, 0, sizeof capture);
+        capturing = 1;
+        send_cmd("DIAG\n");
+        capturing = 0;
+        bulk_rx(rx);
+        strcat(capture, rx);
+        CHECK(strstr(capture, "relay 1 off (zero-cross)") && strstr(capture, "relay 1 off (direct: zero-cross off)"),
+              "DIAG relay events '%s'", capture);
+        relay_model = 0;
+        coil_offset = 0;
+        isr_in_delay = 0;
+        cur_noise[0] = 0;
+        cur_ph[0] = 0; cur_hz[0] = 0;
+    }
+
+    /* ---- diagnostics: CPU reset vs. USB reset ---- */
+    {
+        char rx[1024];
+        memset(host_mem + DIAG_ADDR, 0x5A, DIAG_SIZE);  /* garbage after a real power-off */
+        diag_init(SRS_POR);
+        CHECK(DIAG->resets == 0 && !DIAG->survived, "power-on: fresh block");
+        for (int k = 0; k < 1234; k++) current_isr();  /* uptime 1.234 s */
+        diag_init(SRS_LVD);                             /* supply dip: CPU reset */
+        CHECK(DIAG->resets == 1 && DIAG->prev_uptime_ms == 1234, "LVD reset counted, uptime %u",
+              (unsigned)DIAG->prev_uptime_ms);
+        diag_intentional();                             /* e.g. BOOTLOADER command */
+        diag_init(SRS_ILOP);
+        CHECK(DIAG->resets == 1, "intended reset not counted");
+        diag_init(SRS_POR | SRS_LVD);                   /* short power-on reset, RAM kept */
+        CHECK(DIAG->resets == 2 && DIAG->survived, "short power dip counted");
+        for (int k = 0; k < 500; k++) current_isr();
+        bus_reset();                                    /* host resets the bus */
+        reconnect();
+        CHECK(DIAG->usb_resets >= 1, "USB reset counted");
+        capture_len = 0;
+        memset(capture, 0, sizeof capture);
+        capturing = 1;
+        send_cmd("DIAG\n");
+        capturing = 0;
+        bulk_rx(rx);
+        strcat(capture, rx);
+        CHECK(strstr(capture, "DIAG unexpected CPU resets 2") &&
+              strstr(capture, "CPU start, cause low-voltage") &&
+              strstr(capture, "CPU start, cause illegal-opcode (intended)") &&
+              strstr(capture, "(RAM kept: no power-off)") &&
+              strstr(capture, "USB bus reset by host") && strstr(capture, "OK\r\n"),
+              "DIAG report '%s'", capture);
+        expect_reply("DIAG CLEAR\n", "OK\r\n");
+        CHECK(DIAG->resets == 0 && DIAG->ev_count == 0 && DIAG->usb_resets == 0, "DIAG CLEAR");
     }
 
     /* bus reset deconfigures */

@@ -18,7 +18,7 @@ static uint16_t crc16_byte(uint16_t crc, uint8_t b)
     return crc;
 }
 
-uint8_t serial_get(char *buf)
+uint8_t serial_get(char *buf) __reentrant
 {
     static const char hex[] = "0123456789ABCDEF";
     static const char none[] = "NOSERIAL";

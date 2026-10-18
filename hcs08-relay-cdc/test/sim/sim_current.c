@@ -10,12 +10,20 @@
 #include "jm60.h"
 #include "current.h"
 #include "board.h"
+#include "cal.h"
 
 #define SAMPLES ((const uint16_t *)0x6000)
 #define RESULT  ((volatile uint16_t *)0x0C00)
 #define VALID   (*(volatile uint8_t *)0x0C20)
 
 static uint16_t t;
+
+/* stubs for what current.c uses from relay.c / cal.c */
+__xdata cal_t cal;
+uint8_t relay_get_mask(void) { return 0x3F; }  /* all on: no zero learning */
+uint8_t cal_save(void) __reentrant { return 1; }
+
+#define DC_OUT ((volatile int16_t *)0x0C30)
 
 static const uint8_t sensor_ch[6] = CURRENT_ADC_CHANNELS;
 
@@ -45,6 +53,8 @@ void main(void)
 {
     uint8_t c;
     uint16_t a, b;
+    for (c = 0; c < 6; c++)            /* known zero points: DC and RMS with DC */
+        cal.zero[c] = (uint16_t)(2040u * 16u + (uint16_t)c * 37u - 60u);
     current_init();
     for (t = 0; t < CURRENT_SAMPLES; t++)
         current_isr();
@@ -55,6 +65,7 @@ void main(void)
             VALID = 0;
         RESULT[2 * c] = a;
         RESULT[2 * c + 1] = b;
+        current_get_dc(c, (int16_t *)&DC_OUT[c]);
     }
     sim_done();
 }

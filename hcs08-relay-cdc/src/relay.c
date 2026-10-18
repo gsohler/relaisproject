@@ -7,6 +7,9 @@
 #include "board.h"
 #include "timer.h"
 #include "nvstate.h"
+#include "current.h"
+#include "diag.h"
+#include "zc.h"
 
 #define PIN_PORT(p) ((uint8_t)((p) >> 4))
 #define PIN_BIT(p)  ((uint8_t)((p) & 0x07))
@@ -46,7 +49,7 @@ uint8_t relay_map_valid(void)
     return RELAY_MAP_VALID;
 }
 
-void relay_init(void)
+void relay_init(void) __reentrant
 {
     uint8_t saved = nvstate_load() & (uint8_t)((1u << RELAY_COUNT) - 1);
 
@@ -75,13 +78,23 @@ uint8_t relay_save(void)
     return nvstate_save(state);
 }
 
-void relay_switch(uint8_t idx, uint8_t on)
+void relay_switch(uint8_t idx, uint8_t on) __reentrant
 {
 #if RELAY_MAP_VALID
+    uint8_t pin, mode = ZC_MODE_DIRECT;
     if (idx >= RELAY_COUNT)
         return;
-    pin_pulse(pins[idx][on ? 0 : 1], RELAY_PULSE_MS, RELAY_ACTIVE_LOW);
+    pin = pins[idx][on ? 0 : 1];
+    current_note_switch();
+    if (!on) {                              /* AC load: open at a current zero */
+        pin_idle_output(pin, RELAY_ACTIVE_LOW);
+        mode = zc_switch_off(idx, PIN_DATA(pin), PIN_MASK(pin));
+    }
+    if (mode != ZC_MODE_ZC && mode != ZC_MODE_LATE)
+        pin_pulse(pin, RELAY_PULSE_MS, RELAY_ACTIVE_LOW);
     delay_ms(RELAY_GAP_MS);
+    if (!zc_quiet())
+        diag_event(EV_RELAY, (uint8_t)(idx | (on ? 0x80 : 0)), mode);
     if (on)
         state |= (uint8_t)(1u << idx);
     else

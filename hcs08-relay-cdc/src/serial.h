@@ -6,11 +6,12 @@
 #define SERIAL_H
 
 #include <stdint.h>
+#include "jm60.h"
 
 #define SERIAL_STR_LEN 16       /* hex digits */
 
 /* Writes the serial number as 16 hex digits + NUL to buf (17 bytes).
  * Returns 0 and writes "NOSERIAL" if the slot is empty or damaged. */
-uint8_t serial_get(char *buf);
+uint8_t serial_get(char *buf) __reentrant;
 
 #endif

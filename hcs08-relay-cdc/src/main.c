@@ -10,7 +10,14 @@
  *   ID               -> identification string, incl. serial number
  *   SERIAL           -> "SERIAL <16 hex digits>" or "ERR no serial"
  *   CURRENT          -> "CURRENT 1:0.42 2:0.00 ... 6:0.00", 50 Hz RMS in A
- *   CURRENT RMS      -> same format, true RMS (incl. harmonics and noise)
+ *   CURRENT RMS      -> same format, true RMS (incl. harmonics, noise and DC)
+ *   CURRENT DC       -> same format, signed DC part ("?" = sensor zero not known yet)
+ *   CURRENT ZERO     -> stores the present readings as zero points (no current!)
+ *   ZC               -> zero-cross switching: on/off, delays, last switching
+ *   ZC ON | ZC OFF   -> switch zero-cross switching on/off (stored)
+ *   ZC CAL <n>       -> calibrate the OFF delay of relay n (AC load needed)
+ *   DIAG             -> uptime, CPU reset cause, USB resets/errors, event log
+ *   DIAG CLEAR       -> clear the counters and the log
  *   ADC              -> debug: mean and peak-peak of all ADC inputs, VDD
  *   HELP or ?        -> command list
  *   BOOTLOADER       -> "OK", then the board restarts as USB drive (bootloader)
@@ -26,8 +33,11 @@
 #include "serial.h"
 #include "current.h"
 #include "nvfix.h"
+#include "diag.h"
+#include "cal.h"
+#include "zc.h"
 
-#define FW_VERSION "1.11"
+#define FW_VERSION "1.12"
 
 /* NV option bytes, programmed together with the code.
  * NVOPT 0xFFBF: KEYEN=0, FNORED=1, SEC=10 (unsecured). NVPROT 0xFFBD: no protection. */
@@ -131,6 +141,15 @@ static uint8_t parse_target(char *p)
 
 static void ok(void)            { cdc_puts("OK\r\n"); }
 
+static void put_amps(uint16_t ma);
+
+/* signed mA -> "+1.23" / "-0.05" */
+static void put_amps_signed(int16_t ma)
+{
+    cdc_putc(ma < 0 ? '-' : '+');
+    put_amps((uint16_t)(ma < 0 ? -ma : ma));
+}
+
 /* mA -> "12.34" (A, two decimals, rounded) */
 static void put_amps(uint16_t ma)
 {
@@ -174,6 +193,7 @@ static void restart(const char *req)
     volatile uint8_t *magic = HW_PTR(BOOT_MAGIC_ADDR);
 
     delay_ms(20);                   /* let the answer reach the host */
+    diag_intentional();             /* not counted as unexpected reset */
     DisableInterrupts();
     magic[0] = (uint8_t)req[0];
     magic[1] = (uint8_t)req[1];
@@ -187,7 +207,7 @@ static void restart(const char *req)
 #endif
 }
 
-static void execute(char *p)
+static void execute(char *p) __reentrant
 {
     char *a;
     uint8_t m, i;
@@ -241,9 +261,19 @@ static void execute(char *p)
             err("no serial");
         }
     } else if ((a = match(p, "CURRENT")) != 0) {
-        uint8_t rms = match(a, "RMS") != 0;
+        uint8_t rms = match(a, "RMS") != 0, dc = match(a, "DC") != 0;
+        uint8_t zero = match(a, "ZERO") != 0;
         uint16_t i50, irms;
-        if (*a && !rms) { err("args"); return; }
+        char *tr = match(a, "TRACE");
+        if (tr) {                       /* debug: raw samples of one sensor */
+            if (!(m = parse_target(tr)) || m == RELAY_ALL) { err("relay"); return; }
+            for (i = 0; m != 1; i++)
+                m >>= 1;
+            current_trace(i);
+            ok();
+            return;
+        }
+        if (*a && !rms && !dc && !zero) { err("args"); return; }
         if (!current_available()) {
             /* FOPT bit 6 (FNORED) must be 0 and FPROT must be 0xDA, see
              * layout.h. 0x7E/0xFF here means the programmer overwrote
@@ -256,15 +286,60 @@ static void execute(char *p)
             return;
         }
         if (!current_get(0, &i50, &irms)) { err("no data yet"); return; }
+        if (zero) {
+            if (current_zero_store()) ok(); else err("flash");
+            return;
+        }
         cdc_puts("CURRENT");
         for (i = 0; i < RELAY_COUNT; i++) {
-            current_get(i, &i50, &irms);
             cdc_putc(' ');
             cdc_putc((char)('1' + i));
             cdc_putc(':');
-            put_amps(rms ? irms : i50);
+            if (dc) {
+                int16_t idc;
+                uint8_t src = current_get_dc(i, &idc);
+                put_amps_signed(idc);
+                if (src != CURRENT_ZERO_KNOWN)
+                    cdc_putc('?');
+            } else {
+                current_get(i, &i50, &irms);
+                put_amps(rms ? irms : i50);
+            }
         }
         cdc_puts("\r\n");
+    } else if ((a = match(p, "ZC")) != 0) {
+        if (!*a) {
+            zc_report();
+            ok();
+        } else if (match(a, "ON") || match(a, "OFF")) {
+            zc_set_enabled(a[1] == 'N');
+            ok();
+        } else if ((a = match(a, "CAL")) != 0) {
+            if (!(m = parse_target(a)) || m == RELAY_ALL) { err("relay"); return; }
+            for (i = 0; m != 1; i++)
+                m >>= 1;
+            m = zc_calibrate(i);
+            if (m == 0) {
+                zc_report();
+                ok_saved();
+            } else {
+                static const char *const why[] = { "", "no AC load", "no zero crossings",
+                                                   "flash", "no current measurement" };
+                err(why[m]);
+            }
+        } else {
+            err("args");
+        }
+    } else if ((a = match(p, "DIAG")) != 0) {
+        if (match(a, "CLEAR")) {
+            diag_clear();
+            ok();
+        } else if (!*a) {
+            diag_report();
+            ok();
+        } else {
+            err("args");
+        }
     } else if (match(p, "ADC")) {
         current_adc_report();
         ok();
@@ -293,7 +368,8 @@ static void execute(char *p)
         }
     } else if (match(p, "HELP") || match(p, "?")) {
         cdc_puts("ON <n|ALL>, OFF <n|ALL>, TOGGLE <n>, SET <hex>, GET, ID, SERIAL,\r\n"
-                 "CURRENT [RMS], ADC, BOOTLOADER\r\n");
+                 "CURRENT [RMS|DC|ZERO], ZC [ON|OFF|CAL <n>], DIAG [CLEAR],\r\n"
+                 "ADC, BOOTLOADER\r\n");
     } else {
         /* Echo what was received, so wrong line endings or stray bytes
          * (backspace, escape sequences) can be seen. Non-printable bytes
@@ -366,9 +442,11 @@ void main(void)
     uint8_t buf[64];
     uint8_t n, i;
 
+    diag_init(SRS);             /* reset cause, before anything else */
     clock_init();
     timer_init();
     flash_init();               /* flash clock, for the saved relay state */
+    cal_init();                 /* zero-cross delays, sensor zero points */
     relay_init();               /* relays to their saved state */
     usb_init();
     current_init();

@@ -90,7 +90,47 @@ function modeText(m) {
   return m.split('+').map(x => t('mode_' + x)).join(' + ');
 }
 
-function render(data) {
+function relayButtons(b) {
+  const known = b.state >= 0;
+  return [...Array(b.relays || 6)].map((_, i) => {
+    const on = known && (b.state >> i) & 1;
+    const cls = known ? (on ? 'on' : '') : 'unknown';
+    const nm = (b.names && b.names[i]) || '';
+    return `<button class="relay ${cls}" data-addr="${b.addr}" data-n="${i + 1}" data-on="${on ? 1 : 0}" title="${esc(nm)}">${i + 1}${nm ? `<span class="nm">${esc(nm)}</span>` : ''}</button>`;
+  }).join('');
+}
+
+function metaText(b) {
+  const age = b.age_ms === null ? t('status_none') :
+              b.age_ms < 10000 ? t('status_current') : t('status_ago', { s: Math.round(b.age_ms / 1000) });
+  const err = b.last_error ? ` · <span class="error">${esc(b.last_error)}</span>` : '';
+  return `${t('usb_addr')} ${b.addr} · ${esc(b.location)} · ${t('status')}: ${age}${err}`;
+}
+
+/* Static part of a card: created once per board. The polling only updates
+ * the relay buttons and the status line, so the command input (text, focus,
+ * cursor), the last reply and an open name editor stay untouched. */
+function newCard(b) {
+  const card = document.createElement('div');
+  card.className = 'card';
+  card.dataset.card = b.addr;
+  card.innerHTML = `
+    <h2></h2>
+    <div class="meta"></div>
+    <div class="relays"></div>
+    <div class="row">
+      <button class="small" data-addr="${b.addr}" data-cmd="OFF ALL">${t('all_off')}</button>
+      <button class="small" data-addr="${b.addr}" data-cmd="ON ALL">${t('all_on')}</button>
+      <input placeholder="${t('cmd_ph')}" data-raw="${b.addr}">
+      <button class="small" data-addr="${b.addr}" data-send="1">${t('send')}</button>
+      <button class="small" data-addr="${b.addr}" data-edit="1">${t('edit_names')}</button>
+      <span class="reply" id="reply-${b.addr}"></span>
+    </div>
+    <div id="edit-${b.addr}"></div>`;
+  return card;
+}
+
+function render(data, rebuild) {
   last = data;
   const g = data.gateway;
   $('#gwinfo').textContent =
@@ -98,38 +138,25 @@ function render(data) {
     `${t('boards_count', { n: data.boards.length })}, ${t('usb_count', { n: g.usb_devices })} · v${g.version}`;
 
   const box = $('#boards');
+  if (rebuild) box.innerHTML = '';             /* language changed: new labels */
   if (!data.boards.length) {
     box.innerHTML = `<div class="empty">${t('no_boards')}</div>`;
     return;
   }
-  if (busy || editing !== null) return;   // do not redraw while a command runs or names are edited
+  const empty = box.querySelector('.empty');
+  if (empty) empty.remove();
 
-  box.innerHTML = data.boards.map(b => {
-    const known = b.state >= 0;
-    const btns = [...Array(b.relays || 6)].map((_, i) => {
-      const on = known && (b.state >> i) & 1;
-      const cls = known ? (on ? 'on' : '') : 'unknown';
-      const nm = (b.names && b.names[i]) || '';
-      return `<button class="relay ${cls}" data-addr="${b.addr}" data-n="${i + 1}" data-on="${on ? 1 : 0}" title="${esc(nm)}">${i + 1}${nm ? `<span class="nm">${esc(nm)}</span>` : ''}</button>`;
-    }).join('');
-    const age = b.age_ms === null ? t('status_none') :
-                b.age_ms < 10000 ? t('status_current') : t('status_ago', { s: Math.round(b.age_ms / 1000) });
-    const err = b.last_error ? ` · <span class="error">${esc(b.last_error)}</span>` : '';
-    return `<div class="card">
-      <h2>${t('board')} ${esc(b.serial || '?')}</h2>
-      <div class="meta">${t('usb_addr')} ${b.addr} · ${esc(b.location)} · ${t('status')}: ${age}${err}</div>
-      <div class="relays">${btns}</div>
-      <div class="row">
-        <button class="small" data-addr="${b.addr}" data-cmd="OFF ALL">${t('all_off')}</button>
-        <button class="small" data-addr="${b.addr}" data-cmd="ON ALL">${t('all_on')}</button>
-        <input placeholder="${t('cmd_ph')}" data-raw="${b.addr}">
-        <button class="small" data-addr="${b.addr}" data-send="1">${t('send')}</button>
-        <button class="small" data-addr="${b.addr}" data-edit="1">${t('edit_names')}</button>
-        <span class="reply" id="reply-${b.addr}"></span>
-      </div>
-      <div id="edit-${b.addr}"></div>
-    </div>`;
-  }).join('');
+  const present = new Set(data.boards.map(b => String(b.addr)));
+  box.querySelectorAll('[data-card]').forEach(c => { if (!present.has(c.dataset.card)) c.remove(); });
+
+  data.boards.forEach((b, idx) => {
+    let card = box.querySelector(`[data-card="${b.addr}"]`);
+    if (!card) card = newCard(b);
+    if (box.children[idx] !== card) box.insertBefore(card, box.children[idx] || null);
+    card.querySelector('h2').textContent = `${t('board')} ${b.serial || '?'}`;
+    card.querySelector('.meta').innerHTML = metaText(b);
+    if (!busy) card.querySelector('.relays').innerHTML = relayButtons(b);
+  });
 }
 
 async function refresh() {
@@ -149,9 +176,8 @@ async function send(addr, cmd) {
     if (out) { out.textContent = t('error') + ': ' + e; out.className = 'reply error'; }
   }
   busy = false;
+  document.querySelectorAll(`[data-addr="${addr}"]`).forEach(b => b.disabled = false);
   await refresh();
-  const again = $('#reply-' + addr);
-  if (again && out) { again.textContent = out.textContent; again.className = out.className; }
 }
 
 function openEditor(addr) {
@@ -194,6 +220,7 @@ async function saveNames(addr) {
     return;
   }
   editing = null;
+  $('#edit-' + addr).innerHTML = '';
   await refresh();
 }
 
@@ -202,7 +229,7 @@ document.addEventListener('click', (ev) => {
   if (!el.dataset || !el.dataset.addr) return;
   if (el.dataset.edit) { openEditor(el.dataset.addr); return; }
   if (el.dataset.save) { saveNames(el.dataset.addr); return; }
-  if (el.dataset.cancel) { editing = null; refresh(); return; }
+  if (el.dataset.cancel) { editing = null; $('#edit-' + el.dataset.addr).innerHTML = ''; return; }
   if (el.classList.contains('relay')) {
     send(el.dataset.addr, (el.dataset.on === '1' ? 'OFF ' : 'ON ') + el.dataset.n);
   } else if (el.dataset.cmd) {
@@ -213,8 +240,14 @@ document.addEventListener('click', (ev) => {
   }
 });
 
+document.addEventListener('keydown', (ev) => {
+  const inp = ev.target;
+  if (ev.key !== 'Enter' || !inp.dataset || !inp.dataset.raw) return;
+  if (inp.value.trim()) send(inp.dataset.raw, inp.value.trim());
+});
+
 applyI18n();
-langSelect($('#lang'), () => { if (last) render(last); });
+langSelect($('#lang'), () => { editing = null; if (last) render(last, true); });
 refresh();
 setInterval(refresh, 2000);
 </script>

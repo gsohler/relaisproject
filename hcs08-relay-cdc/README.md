@@ -99,6 +99,9 @@ functions (`memset`, `memcpy`, ...); `boot/util.h` has replacements and
 
 | Range | Content |
 |---|---|
+| RAM 0x0C00-0x0C7F | diagnostics block (`DIAG`), not cleared at startup |
+| 0x1200-0x15FF | relay state log (flash, kept by updates) |
+| 0x1600-0x17FF | calibration: zero-cross delays, sensor zero points (flash, kept by updates) |
 | 0x1960-0xDBAF | application |
 | 0xDBB0-0xDBBF | application info block (magic, CRC16, version), written last |
 | 0xDBC0-0xDBFF | application vectors (hardware vector redirection) |
@@ -259,7 +262,15 @@ are ignored.
 | `ID` | `ID <product> FW <version> SN <serial>` |
 | `SERIAL` | `SERIAL <16 hex digits>` or `ERR no serial` |
 | `CURRENT` | `CURRENT 1:0.42 2:0.00 ... 6:0.00` - 50 Hz current per relay output in A |
-| `CURRENT RMS` | same format, true RMS (incl. harmonics and noise) |
+| `CURRENT RMS` | same format, true RMS (incl. harmonics, noise and the DC part) |
+| `CURRENT DC` | `CURRENT 1:+1.50 2:-0.02 ...` - signed DC part; `?` after a value: sensor zero not known yet |
+| `CURRENT TRACE <n>` | debug: the next 100 raw samples (1 ms apart) of the sensor of relay n, 10 per line, then the zero point, `OK` |
+| `CURRENT ZERO` | stores the present readings as zero points (no current may flow!), `OK` |
+| `ZC` | zero-cross switching: `ZC ON delay ms 1:6.41 2:5.00? ...` (`?` = default, not calibrated), then details of the last attempt (mode, half period, peak, the recorded crossings), `OK` |
+| `ZC ON` / `ZC OFF` | switch zero-cross switching on/off (stored), `OK` |
+| `ZC CAL <n>` | calibrate relay n (AC load of at least 50 mA needed), ~10 s; status, then `OK` |
+| `DIAG` | uptime, cause of the last CPU start, CPU/USB reset counters, event log, `OK` |
+| `DIAG CLEAR` | clears counters and event log, `OK` |
 | `ADC` | debug: `ADC <ch> mean <m> pp <p>` for AD0..AD11, then `ADC VDD <mV>`, then `OK` |
 | `BOOTLOADER` | `OK`, then restart as USB drive `RELAYBOOT` |
 | `HELP` or `?` | command list |
@@ -315,6 +326,99 @@ load (a kettle, a heater) on one output and run `ADC` again: that channel's
 peak-peak value rises. The last line shows VDD, measured with the internal
 bandgap (about +-3 %). If VDD is not 5 V, or the sensor output goes through
 a divider, adjust `CURRENT_VREF_MV` / `CURRENT_MV_PER_A`.
+
+**DC currents:** `CURRENT DC` reports the mean minus the zero point of the
+sensor, signed. The zero point is learned automatically whenever a relay
+is off for a whole 100 ms window (no current can flow through its sensor
+then); before that the nominal VDD/2 is assumed, which can be off by up to
+about 0.15 A (shown with `?`). `CURRENT ZERO` stores the present readings
+of all six sensors as zero points in flash (page 0x1600, kept by updates);
+use it with all loads off. Once the zero point is known, `CURRENT RMS`
+includes the DC part. Accuracy: about +-30 mA after zeroing, the ACS712
+offset drifts a little with temperature.
+
+## Zero-cross switching (OFF)
+
+Switching off an AC load while current flows draws an arc at the relay
+contact. The arc burns until the next current zero, and its interference
+can make the host drop the USB connection. Since the current of every relay
+is measured, the firmware times the OFF pulse so that the contact opens
+when (almost) no current flows (`src/zc.c`, `src/zc_plan.c`):
+
+1. The sensor is recorded for 2 mains periods (40 samples at 1 kHz).
+2. A 50 Hz DFT gives the phase of the fundamental (integer CORDIC). For
+   **sine loads** (heaters, incandescent lamps, motors) its zero crossings
+   are the current zeros; the contact opens 0.5 ms before one.
+3. **Loads with a rectifier and capacitor** (LED lamps, power supplies) draw
+   current only in pulses near the voltage peaks and none in between. The
+   samples are folded onto one half period; if the zero of the fundamental
+   lies in a current-free gap of at least 3 ms, the middle of that gap is
+   the target. Opening anywhere in it draws no arc at all.
+4. The pulse starts at  target - margin - delay, where *delay* is the time
+   from the start of the coil pulse to the opening of the contact. The TPM2
+   interrupt starts the pulse at that moment (timer resolution, us).
+5. 1..8 ms after the target the firmware checks whether current still
+   flows ("LATE": the contact opened too late).
+
+Zero-cross switching is used for OFF only, and only with at least 50 mA
+at 50 Hz; DC loads, no load or no current measurement switch at once as
+before. An OFF with zero-cross takes about 0.1 s longer.
+
+Switching ON is not timed: while the relay is open no current flows, so the
+mains phase is unknown. Closing onto a cold incandescent lamp at full power
+(inrush current, contact bounce) can still disturb USB. A ferrite on the USB
+cable close to the board, or a USB isolator (e.g. ADuM3160 module), helps.
+
+**Calibration:** the delay differs a little from relay to relay (data
+sheet: max. 10 ms). Uncalibrated relays use 8.0 ms (measured 7.91 ms on the
+first board, rounded up: opening a little early is harmless, late is not). With an
+AC load connected and switched on, send `ZC CAL <n>`. The relay is switched
+nine times (bisection over a test delay D):
+
+- sine load (heater, kettle, plain incandescent lamp): D is too short if
+  current flows after the target zero; result to about 0.1 ms,
+- load with gaps (dimmer, LED lamp): D is too short if the contact opens
+  after the end of the gap; the result is D plus half the gap width, to
+  about +-0.5 ms (the gap is known to 1 ms), enough for such loads.
+
+The result is stored in flash and shown by `ZC`. If USB drops during the
+calibration, it still finishes; reconnect and check with `ZC`.
+
+`ZC` shows the last attempt: load type (sine / pulses with gap width),
+50 Hz amplitude, target, delay, the current after the target (relative to
+a reference taken 30..50 ms after the target, while the coil is still on:
+the coil current shifts the sensor reading through the shared ground), and
+the 40 samples from the start of the coil pulse on. Debug:
+`CURRENT TRACE <n>` prints 100 raw samples of a sensor.
+
+## Diagnostics: CPU reset or USB reset?
+
+`DIAG` keeps its data in a RAM block (0x0C00) that the startup code does
+not clear, so it survives a CPU reset (not a real power-off):
+
+```
+DIAG uptime 12.345 s, last CPU start: power-on (SRS 82)
+DIAG unexpected CPU resets 0
+DIAG USB bus resets 2, errors 0 (ERRSTAT 00), suspends 0
+DIAG 0.000 s  CPU start, cause power-on
+DIAG 0.040 s  relay 1 off (direct: no AC load)
+...
+DIAG 10.211 s  relay 1 off (zero-cross)
+DIAG 10.230 s  USB bus reset by host
+OK
+```
+
+- **CPU reset** (low voltage, watchdog, illegal opcode...): the counter
+  "unexpected CPU resets" goes up, a `CPU start` line with the cause
+  appears, the uptime starts again and the relays are pulsed into their
+  saved state. A power-on reset with the block intact ("RAM kept: no
+  power-off") means the supply dipped only briefly.
+- **USB reset only**: the CPU keeps running (uptime continues), the host
+  resets the bus ("USB bus reset by host"), often after USB errors (CRC,
+  bit stuffing: a disturbed bus).
+
+The intended resets (BOOTLOADER, update, NVFIX) are marked and not
+counted. `DIAG CLEAR` clears the counters and the log.
 
 ## Implementation notes
 
