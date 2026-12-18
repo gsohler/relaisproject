@@ -259,6 +259,14 @@ are ignored.
 | `TOGGLE <n>` | `OK` |
 | `SET <hex>` – all relays at once from a bit mask | `OK` |
 | `GET` | `STATE hh` |
+| `ONFOR <n\|ALL> <s>` - ON now, OFF again after s seconds (1..65535) | `OK` |
+| `OFFFOR <n\|ALL> <s>` - OFF now, ON again after s seconds | `OK` |
+| `TIMER` | `TIMER 1:0 2:37 ... 6:0` - seconds until the board switches the relay by itself (timer or limit, 0 = never) |
+| `SAFE <n> ON\|OFF\|LAST` / `SAFE` | `OK` / `SAFE 1:LAST 2:ON ...` - safe state per relay (stored) |
+| `LIMIT <n> <s>` / `LIMIT` | `OK` / `LIMIT 1:0 2:600 ...` - max. seconds outside the safe state (stored, 0 = no limit) |
+| `LOCK <n> <m>` / `LOCK <n> 0` / `LOCK` | `OK` / `LOCK 1:2 2:1 3:- ...` - n and m never ON together (stored) |
+| `WATCHDOG <s>` / `WATCHDOG` | `OK` / `WATCHDOG 30` - no command line for s seconds: safe states (stored, 0 = off) |
+| `EVENTS` | `EVENTS 2:LIMIT 3:TIMER` or `EVENTS -` - what the board switched by itself since the last `EVENTS` |
 | `ID` | `ID <product> FW <version> SN <serial>` |
 | `SERIAL` | `SERIAL <16 hex digits>` or `ERR no serial` |
 | `CURRENT` | `CURRENT 1:0.42 2:0.00 ... 6:0.00` - 50 Hz current per relay output in A |
@@ -298,6 +306,62 @@ updates keep it; only a USBDM mass erase clears it (then all relays start
 off). Two pages are used as a log: one byte pair per change, one page erase
 per 255 changes, about 5 million changes in total. If the flash write fails,
 the command answers `ERR state not saved` (the relay has switched anyway).
+
+## Timed switching and safety functions (firmware 1.13)
+
+The board can switch back by itself and protect loads when the host is
+gone. All of this is off by default: a 1.13 board without settings behaves
+like 1.12.
+
+**Timed switching.** `ONFOR 3 45` switches relay 3 ON and, 45 s later, OFF
+again. `OFFFOR 2 600` switches relay 2 OFF and 10 min later ON again (e.g.
+a feeding pause for an aquarium pump). `ON`, `OFF`, `TOGGLE` or `SET` for
+the same relay end its timer. The flash keeps the state the relay will
+have *after* the timer, so after a power failure during `ONFOR 3 45`
+relay 3 starts OFF. `TIMER` shows the seconds left.
+
+These are new command names on purpose: firmware 1.12 ignored text after
+the relay number, so `ON 3 45` would have switched relay 3 ON for good.
+1.12 answers `ONFOR` with `ERR command`, and 1.13 answers `ON 3 45` with
+`ERR args`.
+
+**Safe state.** `SAFE <n> ON|OFF|LAST` sets the state a relay goes to when
+something is wrong: OFF for a motor or heater, ON for a circulation pump.
+`LAST` (default) means it has none.
+
+- **Power-up:** relays with `SAFE ON`/`OFF` start in their safe state,
+  `LAST` relays in their stored state (as before).
+- **`LIMIT <n> <s>`:** the relay may stay at most s seconds outside its
+  safe state, then the board switches it back (`EVENTS` shows
+  `n:LIMIT`). Whatever switched it (ON, TOGGLE, SET, a gateway rule);
+  sending ON again does not restart the count. Needs `SAFE ON` or `OFF`.
+- **`WATCHDOG <s>`:** if no known command line arrives for s seconds,
+  every relay with `SAFE ON`/`OFF` goes to its safe state (OFF ones
+  first), once, until the next command. Any known command counts,
+  including `GET`: the gateway polls `GET` every 2 s anyway.
+
+**Lock.** `LOCK 3 4`: relays 3 and 4 are never ON at the same time (motor
+up/down). A command that would turn both ON answers `ERR locked` and
+switches nothing; OFF is never blocked. If an `OFFFOR` timer ends while
+the partner is ON, the relay stays OFF (`EVENTS` shows `n:LOCKED`). A
+locked relay cannot have `SAFE ON` (`ERR safe on` / `ERR locked`), so an
+automatic switching never violates a lock.
+
+**Events.** The board cannot send messages by itself (the gateway opens
+the port only for one command at a time). `EVENTS` lists what the board
+switched on its own since the last `EVENTS`: `TIMER`, `LIMIT`,
+`WATCHDOG`, `LOCKED` per relay, then clears the list.
+
+**Storage.** SAFE, LIMIT, LOCK and WATCHDOG are a second record on the
+calibration page (`CAL_PAGE + 0x40`, `src/guard.h`), written together
+with the calibration by every save. Firmware 1.12 reads only the
+calibration record; after a downgrade the settings have no effect, and
+the next `ZC CAL`/`ZC ON|OFF`/`CURRENT ZERO` under 1.12 erases them.
+
+**Time base.** The TPM2 sampling interrupt counts exact milliseconds.
+Without it (bootloader 1.0, see below) the polled TPM1 tick is used,
+which loses time while the main loop is busy: timers then run slow.
+`ADC` stops the sampling interrupt for ~0.8 s, timers wait that long.
 
 ## Current measurement
 

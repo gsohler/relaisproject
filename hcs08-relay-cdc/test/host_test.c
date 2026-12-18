@@ -318,6 +318,18 @@ void host_delay_hook(uint16_t ms)
     }
 }
 
+/* time base of guard.c in the host test */
+uint32_t host_now_ms(void) { return (uint32_t)sim_ms; }
+
+/* main loop for n seconds: guard_poll() every 100 ms */
+static void run_s(int n)
+{
+    for (int k = 0; k < n * 10; k++) {
+        sim_ms += 100;
+        guard_poll();
+    }
+}
+
 static uint8_t header_ok_test(uint16_t p)
 {
     return host_mem[p] != 0xFF && (uint8_t)~host_mem[p] == host_mem[p + 1];
@@ -516,7 +528,7 @@ int main(void)
     expect_reply("ON 9\n", "ERR relay\r\n");
     expect_reply("FOO\n", "ERR command 'FOO'\r\n");
     expect_reply("\x1b[AX\n", "ERR command '<1B>[AX'\r\n");
-    expect_reply("IDX\x7f\n", "ID 6-Channel Relay Board FW 1.12 SN NOSERIAL\r\n");  /* backspace */
+    expect_reply("IDX\x7f\n", "ID 6-Channel Relay Board FW 1.13 SN NOSERIAL\r\n");  /* backspace */
     expect_reply("ON 2\nON 4\nGET\n", "OK\r\nOK\r\nSTATE 2A\r\n");
     expect_pulses("PE2 PE6");
     /* command split across two packets */
@@ -580,7 +592,7 @@ int main(void)
         static const uint8_t slot[10] = { 0x3F, 0x9A, 0x07, 0xC2, 0xD4, 0x1B, 0x88, 0xE5, 0x90, 0x4C };
         memcpy(host_mem + SERIAL_ADDR, slot, 10);
         expect_reply("SERIAL\n", "SERIAL 3F9A07C2D41B88E5\r\n");
-        expect_reply("ID\n", "ID 6-Channel Relay Board FW 1.12 SN 3F9A07C2D41B88E5\r\n");
+        expect_reply("ID\n", "ID 6-Channel Relay Board FW 1.13 SN 3F9A07C2D41B88E5\r\n");
         n = control_read(0x80, 6, 0x0303, 0x0409, 255, buf);
         char sn[17] = { 0 };
         for (int k = 0; k < 16; k++) sn[k] = (char)buf[2 + 2 * k];
@@ -1014,6 +1026,177 @@ int main(void)
               "DIAG report '%s'", capture);
         expect_reply("DIAG CLEAR\n", "OK\r\n");
         CHECK(DIAG->resets == 0 && DIAG->ev_count == 0 && DIAG->usb_resets == 0, "DIAG CLEAR");
+    }
+
+    /* ---- firmware 1.13: ONFOR/OFFFOR, TIMER, SAFE, LIMIT, LOCK, WATCHDOG, EVENTS ---- */
+    {
+        guard_init();
+        expect_reply("OFF ALL\n", "OK\r\n");
+        pulse_log[0] = 0;
+        /* defaults = behaviour of 1.12 */
+        expect_reply("SAFE\n", "SAFE 1:LAST 2:LAST 3:LAST 4:LAST 5:LAST 6:LAST\r\n");
+        expect_reply("LIMIT\n", "LIMIT 1:0 2:0 3:0 4:0 5:0 6:0\r\n");
+        expect_reply("LOCK\n", "LOCK 1:- 2:- 3:- 4:- 5:- 6:-\r\n");
+        expect_reply("WATCHDOG\n", "WATCHDOG 0\r\n");
+        expect_reply("TIMER\n", "TIMER 1:0 2:0 3:0 4:0 5:0 6:0\r\n");
+        expect_reply("EVENTS\n", "EVENTS -\r\n");
+
+        /* 1.12 ignored text after the relay; 1.13 refuses it (ON 3 45 must not mean ON 3) */
+        expect_reply("ON 3 45\n", "ERR args\r\n");
+        expect_reply("OFF ALL X\n", "ERR args\r\n");
+        expect_reply("TOGGLE 2 1\n", "ERR args\r\n");
+        expect_pulses("");
+
+        /* ONFOR: ON now, OFF after the time; flash already holds the end state */
+        expect_reply("ONFOR 3 45\n", "OK\r\n");
+        expect_pulses("PE4");
+        expect_reply("GET\n", "STATE 04\r\n");
+        CHECK(nvstate_load() == 0x00, "ONFOR stores the end state, got %02X", nvstate_load());
+        run_s(20);
+        expect_reply("TIMER\n", "TIMER 1:0 2:0 3:25 4:0 5:0 6:0\r\n");
+        run_s(24);
+        expect_pulses("");
+        run_s(1);
+        expect_pulses("PE5");
+        expect_reply("GET\n", "STATE 00\r\n");
+        expect_reply("EVENTS\n", "EVENTS 3:TIMER\r\n");
+        expect_reply("EVENTS\n", "EVENTS -\r\n");          /* cleared by reading */
+
+        /* OFFFOR: OFF now, ON again afterwards (feeding pause) */
+        expect_reply("ON 2\n", "OK\r\n");
+        expect_reply("OFFFOR 2 10\n", "OK\r\n");
+        expect_pulses("PE2 PE3");
+        CHECK(nvstate_load() == 0x02, "OFFFOR stores ON, got %02X", nvstate_load());
+        run_s(10);
+        expect_pulses("PE2");
+        expect_reply("GET\n", "STATE 02\r\n");
+
+        /* a plain ON/OFF ends the timer */
+        expect_reply("ONFOR 1 10\n", "OK\r\n");
+        expect_reply("ON 1\n", "OK\r\n");
+        expect_reply("TIMER\n", "TIMER 1:0 2:0 3:0 4:0 5:0 6:0\r\n");
+        run_s(15);
+        expect_reply("GET\n", "STATE 03\r\n");
+        expect_reply("ONFOR 1 0\n", "ERR time\r\n");
+        expect_reply("ONFOR 1 65536\n", "ERR time\r\n");
+        expect_reply("ONFOR 1\n", "ERR time\r\n");
+        expect_reply("ONFOR 7 5\n", "ERR relay\r\n");
+        expect_reply("OFF ALL\n", "OK\r\n");
+        expect_reply("EVENTS\n", "EVENTS 2:TIMER\r\n");
+        pulse_log[0] = 0;
+
+        /* SAFE + LIMIT: aquarium pump (relay 2) never longer than 5 s OFF */
+        expect_reply("LIMIT 2 5\n", "ERR no safe state\r\n");
+        expect_reply("SAFE 2 ON\n", "OK\r\n");
+        expect_reply("LIMIT 2 5\n", "OK\r\n");
+        expect_reply("SAFE 2 LAST\n", "ERR limit set\r\n");
+        expect_reply("SAFE 2 MAYBE\n", "ERR args\r\n");
+        expect_reply("TIMER\n", "TIMER 1:0 2:5 3:0 4:0 5:0 6:0\r\n");  /* OFF = unsafe */
+        run_s(5);
+        expect_pulses("PE2");
+        expect_reply("EVENTS\n", "EVENTS 2:LIMIT\r\n");
+        expect_reply("OFF 2\n", "OK\r\n");                 /* counts again from 5 */
+        run_s(3);
+        expect_reply("OFF 2\n", "OK\r\n");                 /* re-sending does not extend */
+        run_s(2);
+        expect_reply("GET\n", "STATE 02\r\n");
+        expect_reply("OFFFOR 2 60\n", "OK\r\n");           /* LIMIT wins over a longer pause */
+        run_s(5);
+        expect_reply("GET\n", "STATE 02\r\n");
+        expect_reply("TIMER\n", "TIMER 1:0 2:0 3:0 4:0 5:0 6:0\r\n");
+        expect_reply("EVENTS\n", "EVENTS 2:LIMIT\r\n");
+        pulse_log[0] = 0;
+
+        /* LOCK: gate motor up (3) / down (4) */
+        expect_reply("LOCK 2 3\n", "ERR safe on\r\n");
+        expect_reply("LOCK 3 3\n", "ERR relay\r\n");
+        expect_reply("SAFE 3 OFF\n", "OK\r\n");
+        expect_reply("SAFE 4 OFF\n", "OK\r\n");
+        expect_reply("LOCK 3 4\n", "OK\r\n");
+        expect_reply("LOCK\n", "LOCK 1:- 2:- 3:4 4:3 5:- 6:-\r\n");
+        expect_reply("SAFE 3 ON\n", "ERR locked\r\n");
+        expect_reply("ON 3\n", "OK\r\n");
+        expect_pulses("PE4");
+        expect_reply("ON 4\n", "ERR locked\r\n");
+        expect_reply("TOGGLE 4\n", "ERR locked\r\n");
+        expect_reply("SET 0E\n", "ERR locked\r\n");
+        expect_reply("ON ALL\n", "ERR locked\r\n");
+        expect_reply("ONFOR 4 5\n", "ERR locked\r\n");
+        expect_pulses("");                                  /* nothing switched */
+        expect_reply("OFF 4\n", "OK\r\n");                 /* OFF is never blocked */
+        expect_reply("OFFFOR 4 2\n", "OK\r\n");            /* end would violate the lock */
+        run_s(2);
+        expect_reply("GET\n", "STATE 06\r\n");
+        expect_reply("EVENTS\n", "EVENTS 4:LOCKED\r\n");
+        expect_reply("LIMIT 3 8\n", "OK\r\n");
+        run_s(8);                                           /* motor never longer than 8 s */
+        expect_reply("GET\n", "STATE 02\r\n");
+        expect_reply("EVENTS\n", "EVENTS 3:LIMIT\r\n");
+        pulse_log[0] = 0;
+
+        /* WATCHDOG: no command line -> safe states, once (limits off for this part) */
+        expect_reply("LIMIT 2 0\n", "OK\r\n");
+        expect_reply("LIMIT 3 0\n", "OK\r\n");
+        expect_reply("WATCHDOG 10\n", "OK\r\n");
+        expect_reply("ON 3\n", "OK\r\n");
+        expect_reply("OFF 2\n", "OK\r\n");
+        expect_reply("ON 5\n", "OK\r\n");                  /* SAFE LAST: untouched */
+        pulse_log[0] = 0;
+        run_s(9);
+        expect_reply("GET\n", "STATE 14\r\n");             /* GET restarts the watchdog */
+        run_s(9);
+        expect_pulses("");
+        run_s(1);
+        expect_pulses("PE5 PE2");                           /* OFF ones first, then ON */
+        run_s(30);
+        expect_pulses("");                                  /* fired once */
+        expect_reply("EVENTS\n", "EVENTS 2:WATCHDOG 3:WATCHDOG\r\n");
+        expect_reply("FOO\n", "ERR command 'FOO'\r\n");    /* unknown: no restart */
+        expect_reply("WATCHDOG\n", "WATCHDOG 10\r\n");
+        expect_reply("WATCHDOG 0\n", "OK\r\n");
+        expect_reply("OFF ALL\n", "OK\r\n");
+        expect_reply("LIMIT 2 5\n", "OK\r\n");
+        expect_reply("LIMIT 3 8\n", "OK\r\n");
+        expect_reply("ON 2\n", "OK\r\n");
+        pulse_log[0] = 0;
+
+        /* settings survive a restart and a calibration save */
+        expect_reply("ZC OFF\n", "OK\r\n");                /* cal_save() erases the page */
+        expect_reply("ZC ON\n", "OK\r\n");
+        cal_init();
+        expect_reply("SAFE\n", "SAFE 1:LAST 2:ON 3:OFF 4:OFF 5:LAST 6:LAST\r\n");
+        expect_reply("LIMIT\n", "LIMIT 1:0 2:5 3:8 4:0 5:0 6:0\r\n");
+        expect_reply("LOCK\n", "LOCK 1:- 2:- 3:4 4:3 5:- 6:-\r\n");
+        CHECK(host_mem[CAL_PAGE] == 'Z' && host_mem[CAL_PAGE + 1] == 'C' && host_mem[CAL_PAGE + 2] == 1,
+              "calibration record unchanged for firmware 1.12");
+        host_mem[CAL_PAGE + GUARD_OFFSET + 3] ^= 0x01;      /* damaged record -> defaults */
+        cal_init();
+        expect_reply("SAFE\n", "SAFE 1:LAST 2:LAST 3:LAST 4:LAST 5:LAST 6:LAST\r\n");
+        host_mem[CAL_PAGE + GUARD_OFFSET + 3] ^= 0x01;
+        cal_init();
+        expect_reply("LIMIT\n", "LIMIT 1:0 2:5 3:8 4:0 5:0 6:0\r\n");
+
+        /* power-up: SAFE relays start in their safe state, LAST ones as stored */
+        expect_reply("SET 0D\n", "ERR locked\r\n");
+        expect_reply("SET 25\n", "OK\r\n");                /* 1, 3, 6 ON; 2 OFF */
+        expect_reply("ONFOR 5 100\n", "OK\r\n");
+        pulse_log[0] = 0;
+        relay_init();                                       /* power failure */
+        guard_init();
+        expect_pulses("PE0 PE2 PE5 PE7 PF1 PF2");           /* 1 ON, 2 ON, 3 OFF, 4 OFF, 5 OFF (timer), 6 ON */
+        expect_reply("GET\n", "STATE 23\r\n");
+
+        /* back to the defaults */
+        expect_reply("LOCK 3 0\n", "OK\r\n");
+        expect_reply("LOCK\n", "LOCK 1:- 2:- 3:- 4:- 5:- 6:-\r\n");
+        expect_reply("LIMIT 2 0\n", "OK\r\n");
+        expect_reply("LIMIT 3 0\n", "OK\r\n");
+        expect_reply("SAFE 2 LAST\n", "OK\r\n");
+        expect_reply("SAFE 3 LAST\n", "OK\r\n");
+        expect_reply("SAFE 4 LAST\n", "OK\r\n");
+        expect_reply("OFF ALL\n", "OK\r\n");
+        expect_reply("EVENTS\n", "EVENTS -\r\n");
+        pulse_log[0] = 0;
     }
 
     /* bus reset deconfigures */

@@ -36,7 +36,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", help="serial device (default: auto-detect by USB ID)")
-    ap.add_argument("command", help="on, off, toggle, set, get, id, bootloader, raw")
+    ap.add_argument("command", help="on, off, toggle, set, get, onfor, offfor, timer, safe, limit, lock, watchdog, events, id, bootloader, raw")
     ap.add_argument("args", nargs="*")
     a = ap.parse_args()
 

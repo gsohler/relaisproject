@@ -8,6 +8,25 @@
 #define BUS_HZ 24000000UL
 #define TICK_MOD ((uint16_t)(BUS_HZ / 1000 - 1))   /* 23999 -> 1 ms */
 
+static __xdata uint32_t ticks;          /* TPM1 overflows seen, see timer_ms() */
+
+/* Consumes a pending TPM1 overflow; 1 if there was one */
+static uint8_t tick(void)
+{
+    if (TPM1SC & TPMSC_TOF) {
+        TPM1SC &= (uint8_t)~TPMSC_TOF;      /* clear: read with TOF set, write 0 */
+        ticks++;
+        return 1;
+    }
+    return 0;
+}
+
+uint32_t timer_ms(void)
+{
+    tick();
+    return ticks;
+}
+
 void timer_init(void)
 {
     TPM1SC = 0;                 /* stop */
@@ -28,10 +47,8 @@ void delay_ms(uint16_t ms)
 {
     while (ms) {
         usb_poll();
-        if (TPM1SC & TPMSC_TOF) {
-            TPM1SC &= (uint8_t)~TPMSC_TOF;  /* clear: read with TOF set, write 0 */
+        if (tick())
             ms--;
-        }
     }
 }
 #endif

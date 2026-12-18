@@ -1,8 +1,9 @@
 /*
  * cal.c - Calibration page, see cal.h.
  *
- * Saved rarely (calibration commands only): the page is erased and the
- * record programmed again. A power failure in between loses the
+ * Saved rarely (calibration and guard commands only): the page is erased
+ * and both records programmed again: the calibration record at the start
+ * (read by firmware 1.12 too) and the guard settings at GUARD_OFFSET. A power failure in between loses the
  * calibration (defaults are used then); it can simply be repeated.
  */
 #include "jm60.h"
@@ -10,9 +11,12 @@
 #include "flash.h"
 #include "current.h"
 #include "cal.h"
+#include "guard.h"
 #include <stddef.h>
 
 __xdata cal_t cal;
+
+_Static_assert(sizeof(cal_t) <= GUARD_OFFSET, "cal_t overlaps the guard record");
 
 static uint8_t checksum(const uint8_t *p) __reentrant
 {
@@ -43,6 +47,7 @@ void cal_init(void) __reentrant
     if (cal.magic0 != 'Z' || cal.magic1 != 'C' || cal.version != 1 ||
         cal.check != checksum(d))
         defaults();
+    guard_load();                       /* second record on the page (guard.h) */
 }
 
 uint8_t cal_save(void) __reentrant
@@ -54,6 +59,11 @@ uint8_t cal_save(void) __reentrant
     ok = flash_erase_page(CAL_PAGE);
     for (n = 0; ok && n < (uint8_t)sizeof(cal_t); n++)
         ok = flash_program((uint16_t)(CAL_PAGE + n), d[n]);
+    /* the erase also removed the guard settings: program them again */
+    guard_seal();
+    d = (uint8_t *)&gcfg;
+    for (n = 0; ok && n < (uint8_t)sizeof(guard_cfg_t); n++)
+        ok = flash_program((uint16_t)(CAL_PAGE + GUARD_OFFSET + n), d[n]);
     current_resume();
     return ok;
 }

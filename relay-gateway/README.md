@@ -137,7 +137,9 @@ curl -X POST http://relaygw-xxxx.local/api/cmd -d '{"addr":3,"cmd":"ON 2"}'
 ```
 
 `addr` is the USB address from `/api/boards`. Commands are the same as over
-USB: `ON n|ALL`, `OFF n|ALL`, `TOGGLE n`, `SET hh`, `GET`, `ID`.
+USB: `ON n|ALL`, `OFF n|ALL`, `TOGGLE n`, `SET hh`, `GET`, `ID`, and with board
+firmware 1.13 `ONFOR`, `OFFFOR`, `TIMER`, `SAFE`, `LIMIT`, `LOCK`, `WATCHDOG`,
+`EVENTS` (see the board README).
 `BOOTLOADER` is refused: the board would turn into a USB drive that the
 gateway cannot use (firmware updates over a direct USB connection). With password: `curl -u admin:PASSWORD …`
 

@@ -10,6 +10,7 @@
 #include "current.h"
 #include "diag.h"
 #include "zc.h"
+#include "guard.h"
 
 #define PIN_PORT(p) ((uint8_t)((p) >> 4))
 #define PIN_BIT(p)  ((uint8_t)((p) & 0x07))
@@ -57,6 +58,7 @@ void relay_init(void) __reentrant
 #if !RELAY_RESTORE_AT_BOOT
     saved = 0;
 #endif
+    saved = guard_boot_mask(saved);     /* SAFE ON/OFF relays start in their safe state */
 #if RELAY_MAP_VALID
     {
         uint8_t i;
@@ -75,7 +77,9 @@ void relay_init(void) __reentrant
 
 uint8_t relay_save(void)
 {
-    return nvstate_save(state);
+    /* relays with a running ONFOR/OFFFOR timer are stored in the state
+     * they get when the timer ends: after a power failure they start so */
+    return nvstate_save(guard_persist(state));
 }
 
 void relay_switch(uint8_t idx, uint8_t on) __reentrant

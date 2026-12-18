@@ -6,6 +6,23 @@ on the RELAYBOOT drive).
 
 ## Firmware
 
+### 1.13
+- Timed switching: `ONFOR <n|ALL> <s>`, `OFFFOR <n|ALL> <s>` (switch
+  back after s seconds), `TIMER` (seconds left). The flash stores the
+  state after the timer, so a power failure ends in that state.
+- Safety functions, stored on the calibration page (second record,
+  ignored by 1.12): `SAFE <n> ON|OFF|LAST` (safe state per relay, used
+  at power-up), `LIMIT <n> <s>` (max. time outside the safe state),
+  `LOCK <n> <m>` (never both ON, `ERR locked`), `WATCHDOG <s>` (no
+  command line for s seconds: safe states). Defaults: all off, i.e. the
+  behaviour of 1.12.
+- `EVENTS`: what the board switched by itself (TIMER, LIMIT, WATCHDOG,
+  LOCKED) since the last query.
+- `ON`, `OFF`, `TOGGLE` refuse text after the relay (`ERR args`); 1.12
+  ignored it, so `ON 3 45` meant `ON 3`.
+- `timer_ms()`: TPM1 overflows counted in `delay_ms()` and in the main
+  loop (fallback time base without the TPM2 interrupt).
+
 ### 1.12
 - `DIAG` / `DIAG CLEAR`: tells a CPU reset from a USB reset. RAM block that
   survives CPU resets: uptime, reset cause (SRS), unexpected resets, USB

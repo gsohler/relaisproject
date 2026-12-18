@@ -71,8 +71,10 @@
 #define DIAG_ADDR        0x0C00u
 #define DIAG_SIZE        0x0080u
 
-/* Calibration page (cal.c): zero-cross delays, sensor zero points.
- * Outside the application area, so firmware updates keep it. */
+/* Calibration page (cal.c): zero-cross delays, sensor zero points at the
+ * start; guard settings (SAFE, LIMIT, LOCK, WATCHDOG, guard.h) at
+ * CAL_PAGE + GUARD_OFFSET. Outside the application area, so firmware
+ * updates keep it. */
 #define CAL_PAGE         0x1600u
 
 #define BOOT_MAGIC_ADDR  0x10ACu

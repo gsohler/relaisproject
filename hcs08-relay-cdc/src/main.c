@@ -7,6 +7,14 @@
  *   TOGGLE <n>       toggle relay n
  *   SET <hh>         set all relays from a hex bit mask (bit0 = relay 1, 00..3F)
  *   GET              -> "STATE hh"
+ *   ONFOR <n|ALL> <s>   ON now, OFF after s seconds (1..65535)
+ *   OFFFOR <n|ALL> <s>  OFF now, ON after s seconds
+ *   TIMER            -> "TIMER 1:0 2:37 ..." seconds until the board switches itself
+ *   SAFE [<n> ON|OFF|LAST]   safe state per relay (stored), without args: list
+ *   LIMIT [<n> <s>]  max. seconds outside the safe state (stored, 0 = none)
+ *   LOCK [<n> <m>]   relays n and m never ON together (stored, m = 0 clears)
+ *   WATCHDOG [<s>]   no command line for s seconds -> safe states (stored, 0 = off)
+ *   EVENTS           -> what the board switched by itself since the last EVENTS
  *   ID               -> identification string, incl. serial number
  *   SERIAL           -> "SERIAL <16 hex digits>" or "ERR no serial"
  *   CURRENT          -> "CURRENT 1:0.42 2:0.00 ... 6:0.00", 50 Hz RMS in A
@@ -36,8 +44,9 @@
 #include "diag.h"
 #include "cal.h"
 #include "zc.h"
+#include "guard.h"
 
-#define FW_VERSION "1.12"
+#define FW_VERSION "1.13"
 
 /* NV option bytes, programmed together with the code.
  * NVOPT 0xFFBF: KEYEN=0, FNORED=1, SEC=10 (unsecured). NVPROT 0xFFBD: no protection. */
@@ -139,6 +148,72 @@ static uint8_t parse_target(char *p)
     return 0;
 }
 
+/* New helpers are __reentrant (locals on the stack): the direct page is full.
+ * Like parse_target, *rest = text after the target (whitespace skipped) */
+static uint8_t parse_target_rest(char *p, char **rest) __reentrant
+{
+    char *a;
+    if ((a = match(p, "ALL")) != 0) {
+        *rest = a;
+        return RELAY_ALL;
+    }
+    if (p[0] >= '1' && p[0] <= '0' + RELAY_COUNT && (p[1] == 0 || p[1] == ' ')) {
+        *rest = skip_ws(p + 1);
+        return (uint8_t)(1u << (p[0] - '1'));
+    }
+    return 0;
+}
+
+/* Decimal 0..65535, alone or followed by a space; *rest = text after it */
+static uint8_t parse_u16(char *p, uint16_t *v, char **rest) __reentrant
+{
+    uint16_t n = 0;
+    uint8_t d;
+    if (*p < '0' || *p > '9')
+        return 0;
+    while (*p >= '0' && *p <= '9') {
+        d = (uint8_t)(*p++ - '0');
+        if (n > 6553u || (n == 6553u && d > 5))
+            return 0;                   /* > 65535 (no 32-bit multiply: library RAM) */
+        n = (uint16_t)(n * 10u + d);
+    }
+    if (*p != 0 && *p != ' ')
+        return 0;
+    *v = n;
+    *rest = skip_ws(p);
+    return 1;
+}
+
+static uint8_t mask_index(uint8_t m) __reentrant
+{
+    uint8_t i = 0;
+    while (m > 1) {
+        m >>= 1;
+        i++;
+    }
+    return i;
+}
+
+static void put_u16(uint16_t v) __reentrant
+{
+    char b[6];
+    uint8_t n = 0;
+    do {
+        b[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    while (n)
+        cdc_putc(b[--n]);
+}
+
+/* " 1:" ... prefix of the per-relay lists */
+static void put_relay_prefix(uint8_t i) __reentrant
+{
+    cdc_putc(' ');
+    cdc_putc((char)('1' + i));
+    cdc_putc(':');
+}
+
 static void ok(void)            { cdc_puts("OK\r\n"); }
 
 static void put_amps(uint16_t ma);
@@ -207,27 +282,60 @@ static void restart(const char *req)
 #endif
 }
 
-static void execute(char *p) __reentrant
+static __xdata uint8_t unknown_cmd;            /* set by execute_cmd() for an unknown command */
+
+/* Switches the relays in m ON or OFF (always pulses) */
+static void switch_mask(uint8_t m, uint8_t on) __reentrant
+{
+    uint8_t i;
+    for (i = 0; i < RELAY_COUNT; i++)
+        if (m & (1u << i))
+            relay_switch(i, on);    /* always pulse, even if state says so */
+}
+
+/* SAFE, LIMIT, LOCK, WATCHDOG: store the settings, answer */
+static void guard_saved(void) __reentrant
+{
+    if (cal_save())
+        ok();
+    else
+        err("flash");
+}
+
+static void execute_cmd(char *p) __reentrant
 {
     char *a;
     uint8_t m, i;
-
-    p = skip_ws(p);
-    if (*p == 0)
-        return;
+    uint16_t s;
 
     if ((a = match(p, "ON")) != 0 || (a = match(p, "OFF")) != 0) {
         uint8_t on = (p[1] == 'N');
         if (!relay_map_valid()) { err("no pin map"); return; }
-        if (!(m = parse_target(a))) { err("relay"); return; }
-        for (i = 0; i < RELAY_COUNT; i++)
-            if (m & (1u << i))
-                relay_switch(i, on);    /* always pulse, even if state says so */
+        if (!(m = parse_target_rest(a, &a))) { err("relay"); return; }
+        if (*a) { err("args"); return; }          /* 1.12 ignored extra text */
+        if (on && guard_locked((uint8_t)(relay_get_mask() | m))) { err("locked"); return; }
+        guard_cancel(m);
+        switch_mask(m, on);
+        guard_update();
+        ok_saved();
+    } else if ((a = match(p, "ONFOR")) != 0 || (a = match(p, "OFFFOR")) != 0) {
+        uint8_t on = (p[1] == 'N');
+        if (!relay_map_valid()) { err("no pin map"); return; }
+        if (!(m = parse_target_rest(a, &a))) { err("relay"); return; }
+        if (!parse_u16(a, &s, &a) || !s || *a) { err("time"); return; }
+        if (on && guard_locked((uint8_t)(relay_get_mask() | m))) { err("locked"); return; }
+        switch_mask(m, on);
+        guard_start(m, on, s);                    /* before saving: stores the end state */
+        guard_update();
         ok_saved();
     } else if ((a = match(p, "TOGGLE")) != 0) {
         if (!relay_map_valid()) { err("no pin map"); return; }
-        if (!(m = parse_target(a))) { err("relay"); return; }
+        if (!(m = parse_target_rest(a, &a))) { err("relay"); return; }
+        if (*a) { err("args"); return; }
+        if (guard_locked((uint8_t)(relay_get_mask() ^ m))) { err("locked"); return; }
+        guard_cancel(m);
         relay_set_mask(relay_get_mask() ^ m);
+        guard_update();
         ok_saved();
     } else if ((a = match(p, "SET")) != 0) {
         int8_t h = hexval(a[0]), l = hexval(a[1]);
@@ -239,8 +347,125 @@ static void execute(char *p) __reentrant
             if (a[2] && a[2] != ' ') { err("mask"); return; }
         }
         if (m & (uint8_t)~RELAY_ALL) { err("mask"); return; }
+        if (guard_locked(m)) { err("locked"); return; }
+        guard_cancel(RELAY_ALL);
         relay_set_mask(m);
+        guard_update();
         ok_saved();
+    } else if (match(p, "TIMER")) {
+        cdc_puts("TIMER");
+        for (i = 0; i < RELAY_COUNT; i++) {
+            put_relay_prefix(i);
+            put_u16(guard_left(i));
+        }
+        cdc_puts("\r\n");
+    } else if ((a = match(p, "SAFE")) != 0) {
+        if (!*a) {
+            cdc_puts("SAFE");
+            for (i = 0; i < RELAY_COUNT; i++) {
+                put_relay_prefix(i);
+                cdc_puts(gcfg.safe[i] == SAFE_ON ? "ON" : gcfg.safe[i] == SAFE_OFF ? "OFF" : "LAST");
+            }
+            cdc_puts("\r\n");
+            return;
+        }
+        if (!(m = parse_target_rest(a, &a)) || m == RELAY_ALL) { err("relay"); return; }
+        i = mask_index(m);
+        if (match(a, "ON")) {
+            if (gcfg.lock[i] != LOCK_NONE) { err("locked"); return; }
+            gcfg.safe[i] = SAFE_ON;
+        } else if (match(a, "OFF")) {
+            gcfg.safe[i] = SAFE_OFF;
+        } else if (match(a, "LAST")) {
+            if (gcfg.limit[i]) { err("limit set"); return; }
+            gcfg.safe[i] = SAFE_LAST;
+        } else {
+            err("args");
+            return;
+        }
+        guard_update();
+        guard_saved();
+    } else if ((a = match(p, "LIMIT")) != 0) {
+        if (!*a) {
+            cdc_puts("LIMIT");
+            for (i = 0; i < RELAY_COUNT; i++) {
+                put_relay_prefix(i);
+                put_u16(gcfg.limit[i]);
+            }
+            cdc_puts("\r\n");
+            return;
+        }
+        if (!(m = parse_target_rest(a, &a)) || m == RELAY_ALL) { err("relay"); return; }
+        if (!parse_u16(a, &s, &a) || *a) { err("time"); return; }
+        i = mask_index(m);
+        if (s && gcfg.safe[i] == SAFE_LAST) { err("no safe state"); return; }
+        gcfg.limit[i] = s;
+        guard_update();
+        guard_saved();
+    } else if ((a = match(p, "LOCK")) != 0) {
+        uint8_t j, k;
+        if (!*a) {
+            cdc_puts("LOCK");
+            for (i = 0; i < RELAY_COUNT; i++) {
+                put_relay_prefix(i);
+                if (gcfg.lock[i] == LOCK_NONE)
+                    cdc_putc('-');
+                else
+                    cdc_putc((char)('1' + gcfg.lock[i]));
+            }
+            cdc_puts("\r\n");
+            return;
+        }
+        if (!(m = parse_target_rest(a, &a)) || m == RELAY_ALL) { err("relay"); return; }
+        i = mask_index(m);
+        if (a[0] == '0' && a[1] == 0) {           /* LOCK n 0: remove the pair */
+            j = gcfg.lock[i];
+            if (j != LOCK_NONE)
+                gcfg.lock[j] = LOCK_NONE;
+            gcfg.lock[i] = LOCK_NONE;
+            guard_saved();
+            return;
+        }
+        if (!(m = parse_target_rest(a, &a)) || m == RELAY_ALL || *a) { err("relay"); return; }
+        j = mask_index(m);
+        if (j == i) { err("relay"); return; }
+        if (gcfg.safe[i] == SAFE_ON || gcfg.safe[j] == SAFE_ON) { err("safe on"); return; }
+        if ((relay_get_mask() & (1u << i)) && (relay_get_mask() & (1u << j))) { err("both on"); return; }
+        k = gcfg.lock[i];                         /* old partners lose their pair */
+        if (k != LOCK_NONE)
+            gcfg.lock[k] = LOCK_NONE;
+        k = gcfg.lock[j];
+        if (k != LOCK_NONE)
+            gcfg.lock[k] = LOCK_NONE;
+        gcfg.lock[i] = j;
+        gcfg.lock[j] = i;
+        guard_saved();
+    } else if ((a = match(p, "WATCHDOG")) != 0) {
+        if (!*a) {
+            cdc_puts("WATCHDOG ");
+            put_u16(gcfg.watchdog);
+            cdc_puts("\r\n");
+            return;
+        }
+        if (!parse_u16(a, &s, &a) || *a) { err("time"); return; }
+        gcfg.watchdog = s;
+        guard_kick();
+        guard_saved();
+    } else if (match(p, "EVENTS")) {
+        static const char *const why[GEV_COUNT] = { "TIMER", "LIMIT", "WATCHDOG", "LOCKED" };
+        uint8_t r, any = 0;
+        cdc_puts("EVENTS");
+        for (i = 0; i < RELAY_COUNT; i++)
+            for (r = 0; r < GEV_COUNT; r++)
+                if (guard_events(r) & (1u << i)) {
+                    put_relay_prefix(i);
+                    cdc_puts(why[r]);
+                    any = 1;
+                }
+        if (!any)
+            cdc_puts(" -");
+        cdc_puts("\r\n");
+        guard_events_clear();
     } else if (match(p, "GET") || match(p, "STATE")) {
         cdc_puts("STATE ");
         put_hex8(relay_get_mask());
@@ -368,9 +593,12 @@ static void execute(char *p) __reentrant
         }
     } else if (match(p, "HELP") || match(p, "?")) {
         cdc_puts("ON <n|ALL>, OFF <n|ALL>, TOGGLE <n>, SET <hex>, GET, ID, SERIAL,\r\n"
+                 "ONFOR <n|ALL> <s>, OFFFOR <n|ALL> <s>, TIMER, EVENTS,\r\n"
+                 "SAFE [<n> ON|OFF|LAST], LIMIT [<n> <s>], LOCK [<n> <m>], WATCHDOG [<s>],\r\n"
                  "CURRENT [RMS|DC|ZERO], ZC [ON|OFF|CAL <n>], DIAG [CLEAR],\r\n"
                  "ADC, BOOTLOADER\r\n");
     } else {
+        unknown_cmd = 1;
         /* Echo what was received, so wrong line endings or stray bytes
          * (backspace, escape sequences) can be seen. Non-printable bytes
          * are shown as <hh>. */
@@ -386,6 +614,17 @@ static void execute(char *p) __reentrant
         }
         cdc_puts("'\r\n");
     }
+}
+
+static void execute(char *p) __reentrant
+{
+    p = skip_ws(p);
+    if (*p == 0)
+        return;
+    unknown_cmd = 0;
+    execute_cmd(p);
+    if (!unknown_cmd)
+        guard_kick();               /* any known command restarts the watchdog */
 }
 
 static void feed(char c)
@@ -428,13 +667,22 @@ unsigned char _sdcc_external_startup(void)
 /* Tells the bootloader that this firmware starts fine (crash counter = 0,
  * see boot/decide.c). Missing TPM1 ticks consumed by delay_ms() only make
  * the confirmation come a bit later. */
-static uint16_t uptime_ms;
+static __xdata uint8_t confirmed;
 
 static void boot_confirm(void)
 {
     volatile uint8_t *cnt = HW_PTR(BOOT_COUNT_ADDR);
     cnt[0] = 0;
     cnt[1] = 0xFF;
+}
+
+/* __reentrant: the 32-bit compare would need direct page RAM in main() */
+static void confirm_check(void) __reentrant
+{
+    if (!confirmed && timer_ms() >= APP_CONFIRM_MS) {
+        confirmed = 1;
+        boot_confirm();             /* running fine: clear crash counter */
+    }
 }
 
 void main(void)
@@ -451,15 +699,13 @@ void main(void)
     usb_init();
     current_init();
     EnableInterrupts();         /* only the TPM2 sampling interrupt */
+    guard_init();               /* watchdog, limits: after current_init (time base) */
 
     for (;;) {
         usb_poll();
         current_task();
-        if (uptime_ms < APP_CONFIRM_MS && (TPM1SC & TPMSC_TOF)) {
-            TPM1SC &= (uint8_t)~TPMSC_TOF;
-            if (++uptime_ms == APP_CONFIRM_MS)
-                boot_confirm();         /* running fine: clear crash counter */
-        }
+        confirm_check();
+        guard_poll();                   /* ONFOR/OFFFOR, LIMIT, WATCHDOG */
         n = cdc_read(buf);
         for (i = 0; i < n; i++)
             feed((char)buf[i]);
